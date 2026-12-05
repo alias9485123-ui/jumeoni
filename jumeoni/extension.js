@@ -19,7 +19,11 @@
   // 1.7.0 콘보 → RP 다리: 엔진의 연결된 채팅은 한 방향이라(RP는 콘보를 읽지 않음) 콘보에서 주고받은 최근 문자를 숨김 메시지에 넣는다.
   //  메시지 탭에서 보낸 · 받은 문자는 바로 넣고(호출 없음), 지금 RP 방의 콘보가 답장을 끝냈을 때 · 창을 열 때 · 탭으로 돌아올 때 ·
   //  채팅 입력칸에 새 메시지를 쓰기 시작할 때만 콘보 최근 메시지 8개를 GET 1번(4초에 1번까지). 바뀐 게 있을 때만 숨김 메시지 · 저장.
-  const VERSION = "1.8.0";
+  // 1.9.0 프롬프트 캐시 지키기: 상태를 숨김 메시지 대신 채팅방 전용 로어북의 상시 항목(@ Depth 1)으로 넣는다.
+  //  예전 숨김 메시지는 기록 중간에서 지웠다 새로 붙여서, 그 뒤가 모두 다시 읽혀 캐시가 깨졌다.
+  //  내용이 바뀐 저장 때만 항목 PATCH 1번(처음 한 번만 로어북 찾기 GET 1번 + 만들기 POST). 비면 항목을 끈다. 위 글의 ‘숨김 메시지’는 이제 이 항목이다.
+  //  예전 숨김 메시지가 남아 있으면 한 번만 지운다.
+  const VERSION = "1.9.0";
   const DATA_KEY = "jumeoniV1";
   const POS_KEY = "marinara.jumeoni.fab.v1";
   const PENDING_KEY = "marinara.jumeoni.pending.v1";
@@ -33,6 +37,8 @@
   const ROOT_ID = "jmn-root-v1";
   const CSRF_HEADER = "x-marinara-csrf";
   const CTX_HEAD = "[주머니] 이야기 참고용 현재 상태예요. 자연스럽게만 반영하세요.";
+  const CTX_BOOK_TAG = "jumeoni:context"; // 주머니가 만든 채팅방 전용 로어북 표시
+  const CTX_ENTRY_NAME = "주머니 상태";
   const QUEST_MARK_LINE = "이야기 속에서 위 임무가 실제로 끝났을 때만, 답장 맨 끝에 [임무 완료: 임무 제목]을 한 줄로 덧붙이세요.";
   const SALARY_TOKENS = 800;
   const MONEY_ABSURD = 1000000; // 이 값보다 크고 가장 큰 잔고의 100배보다 크면 잘못 쓴 금액으로 보고 건너뛴다.
@@ -46,7 +52,7 @@
   const RECON_LIMIT = 4; // 답장 맞추기에서 읽는 최근 메시지 수
   const BRIDGE_KEY = "marinara.jumeoni.bridge.v1"; // 콘보 다리를 쓰는 RP 방 id(이 기기). 새로고침 뒤 창을 열지 않아도 다리가 돌게.
   const BRIDGE_LIMIT = 8; // 콘보 다리에서 읽는 최근 메시지 수
-  const FEED_MAX = 6; // 숨김 메시지에 넣는 콘보 문자 줄 수
+  const FEED_MAX = 6; // 상태 항목에 넣는 콘보 문자 줄 수
   const FEED_TEXT = 140; // 한 줄 글자 수
   const FEED_AGE_MS = 3 * 24 * 60 * 60 * 1000; // 3일보다 오래된 줄은 넣지 않는다
   const FEED_TOKENS = 180; // 콘보 문자 묶음 예상 토큰 상한
@@ -217,7 +223,7 @@
     return {
       v: 1, ownerChatId: chatId, pack: { currency: "골드", statName: "", shops: [] },
       wallets: [{ id: uid(), who: "pc", name: "나", balance: 0 }], stat: 0, ledger: [], bag: [], quests: [], deliveries: [],
-      send: true, autoMoney: true, processedReplies: [], prBase: false, usedNote: "", contextMessageId: "", contextText: "",
+      send: true, autoMoney: true, processedReplies: [], prBase: false, usedNote: "", contextMessageId: "", contextText: "", ctxBookId: "", ctxEntryId: "",
       convoBridge: true, convoFeed: [], ledgerShare: 5,
     };
   }
@@ -229,7 +235,7 @@
     const out = { id: str(x.id, 256), who: x.who === "user" ? "user" : "char", name: str(x.name, 40), text: t, ts: Number(x.ts) || 0 };
     return out.id && out.text && out.ts > 0 ? out : null;
   }
-  /** 월급 { amount, when, from }. 셋 다 비면 null. 금액이 0이면 숨김 전달에 넣지 않는다. */
+  /** 월급 { amount, when, from }. 셋 다 비면 null. 금액이 0이면 RP 전달에 넣지 않는다. */
   function normSalary(s) {
     if (!isRecord(s)) return null;
     const out = { amount: num(s.amount), when: str(s.when, 40), from: str(s.from, 60) };
@@ -326,8 +332,11 @@
     // 1.3.0 데이터: 숨김 메시지가 최근 메시지 안에 없으면, 처음 한 번은 가장 새 답장을 이미 처리한 것으로 본다(배달 두 번 넘김 방지).
     d.prBase = !Array.isArray(r.processedReplies) || r.prBase === true;
     d.usedNote = str(r.usedNote, 120);
-    d.contextMessageId = str(r.contextMessageId, 256);
+    d.contextMessageId = str(r.contextMessageId, 256); // 1.8.0까지의 숨김 메시지(남아 있으면 한 번 지운다)
     d.contextText = text(r.contextText, 4000);
+    // 1.9.0: 채팅방 전용 로어북과 그 상태 항목.
+    d.ctxBookId = str(r.ctxBookId, 256);
+    d.ctxEntryId = str(r.ctxEntryId, 256);
     // 1.7.0: 콘보 다리(없던 데이터는 켜짐 · 빈 목록).
     d.convoBridge = r.convoBridge !== false;
     d.ledgerShare = [0, 5, 10, 20].includes(Number(r.ledgerShare)) ? Number(r.ledgerShare) : 5;
@@ -379,7 +388,7 @@
     const names = d.wallets.map((w) => w.name).join(", ");
     return `이야기 속에서 돈이 실제로 오갔을 때만 답장 맨 끝에 한 줄씩 덧붙이세요: [송금: 보내는 사람 → 받는 사람 금액 | 이유] / [입금: 이름 금액 | 이유] / [출금: 이름 금액 | 이유]. 이름은 통장 이름(${names}), 금액은 숫자만. 임무 보상과 최근 거래는 이미 반영되니 빼세요.`;
   }
-  /** RP에 숨김으로 보낼 내용. 보내지 않을 때는 "". 정보만 담고, 장면을 시작하라는 지시는 넣지 않는다. */
+  /** RP에 채팅방 전용 로어북으로 보낼 내용. 보내지 않을 때는 "". 정보만 담고, 장면을 시작하라는 지시는 넣지 않는다. */
   function buildContext(d) {
     if (!d || !d.send) return "";
     const cur = d.pack.currency;
@@ -444,9 +453,9 @@
   function readPending() {
     try { const v = JSON.parse(localStorage.getItem(PENDING_KEY) || "[]"); return arr(v).map(String).slice(-50); } catch { return []; }
   }
-  /** 답장 끝의 완료 표시를 살필 방: RP 방 · 숨김 전달 켜짐 · 진행 중인 임무 1개 이상. */
+  /** 답장 끝의 완료 표시를 살필 방: RP 방 · RP 전달 켜짐 · 진행 중인 임무 1개 이상. */
   const watchQuests = (room) => !!room.data && room.data.send && isRp(room.chat) && room.data.quests.some((q) => q.status === "active");
-  /** 답장 끝의 돈 흐름 표시를 살필 방: RP 방 · 숨김 전달 켜짐 · 자동 반영 켜짐. */
+  /** 답장 끝의 돈 흐름 표시를 살필 방: RP 방 · RP 전달 켜짐 · 자동 반영 켜짐. */
   const watchMoney = (room) => !!room.data && room.data.send && room.data.autoMoney && isRp(room.chat);
   const hasSuggest = (d) => !!d && d.quests.some((q) => q.status === "active" && !!q.doneSuggested);
   /** 답장이 끝난 뒤 할 일이 있는 방: 배달 · 사용 안내 · 진행 중인 임무 · 돈 흐름 자동 반영. */
@@ -714,14 +723,14 @@
     if (room?.saveTimer == null) return;
     timers.clear(room.saveTimer); room.saveTimer = null; void flush(room);
   }
-  /** 숨김 메시지 맞추기 → PATCH 한 번. 월드 팩이 없는 방은 절대 쓰지 않는다. */
+  /** 상태 로어북 항목 맞추기 → PATCH 한 번. 월드 팩이 없는 방은 절대 쓰지 않는다. */
   async function flush(room) {
     const d = room.data;
     if (!d) return;
     if (room.saving) { room.again = true; return; }
     room.saving = true;
     try {
-      try { await syncContext(room, d); } catch (e) { log.warn("[주머니] 숨김 메시지 반영 실패", e); setStatus(`RP에 전달하지 못했어요: ${e.message || e}`); }
+      try { await syncContext(room, d); } catch (e) { log.warn("[주머니] 상태 로어북 반영 실패", e); setStatus(`RP에 전달하지 못했어요: ${e.message || e}`); }
       if (room.data !== d) return;
       d.ownerChatId = room.id;
       await api(`chats/${enc(room.id)}/metadata`, { method: "PATCH", body: { [DATA_KEY]: clone(d) } });
@@ -735,25 +744,82 @@
       softRender();
     }
   }
-  /** 내용이 바뀌었을 때만: 예전 숨김 메시지 삭제 → 새로 만들기. 비면 삭제만. */
+  /** 1.8.0까지의 숨김 메시지가 남아 있으면 한 번만 지운다(없으면 404 무시). */
+  async function dropOldContextMessage(room, d) {
+    if (!d.contextMessageId) return;
+    try { await api(`chats/${enc(room.id)}/messages/${enc(d.contextMessageId)}?trash=false`, { method: "DELETE" }); }
+    catch (e) { if (e.status !== 404) throw e; }
+    d.contextMessageId = ""; d.contextText = "";
+  }
+  /** 내용이 바뀌었을 때만: 채팅방 전용 로어북의 상태 항목(@ Depth 1)을 PATCH 1번. 비면 항목을 끈다(지우지 않음).
+   *  기록 중간의 메시지를 지우거나 끝에 붙이지 않으므로 프롬프트 캐시가 깨지지 않는다. */
   async function syncContext(room, d) {
     if (!isRp(room.chat)) return;
+    await dropOldContextMessage(room, d);
     const content = buildContext(d);
-    const outdated = content !== d.contextText || (!!content && !d.contextMessageId) || (!content && !!d.contextMessageId);
-    if (!outdated) return;
-    if (d.contextMessageId) {
-      const old = d.contextMessageId;
-      try { await api(`chats/${enc(room.id)}/messages/${enc(old)}?trash=false`, { method: "DELETE" }); }
-      catch (e) { if (e.status !== 404) throw e; }
-      d.contextMessageId = ""; d.contextText = "";
+    if (content === d.contextText && (!content || d.ctxEntryId)) return;
+    if (!content) {
+      if (d.ctxBookId && d.ctxEntryId) {
+        try { await api(ctxEntryPath(d), { method: "PATCH", body: { enabled: false } }); }
+        catch (e) { if (e.status !== 404) throw e; d.ctxBookId = ""; d.ctxEntryId = ""; }
+      }
+      d.contextText = "";
+      return;
     }
-    if (content) {
-      const created = await api(`chats/${enc(room.id)}/messages`, { method: "POST", body: { role: "system", characterId: null, content, extra: { hiddenFromUser: true, jumeoni: true } } });
-      const id = str(created?.id, 256);
-      if (!id) throw new Error("메시지 id를 돌려받지 못했어요.");
-      d.contextMessageId = id;
+    // 로어북이나 항목이 지워졌으면(404) id를 비우고 한 번만 다시 만든다.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        if (d.ctxBookId && d.ctxEntryId) await api(ctxEntryPath(d), { method: "PATCH", body: { content, enabled: true } });
+        else await ensureCtxEntry(room, d, content);
+        break;
+      } catch (e) {
+        if (e.status !== 404 || attempt > 0) throw e;
+        d.ctxBookId = ""; d.ctxEntryId = "";
+      }
     }
     d.contextText = content;
+  }
+  const ctxEntryPath = (d) => `lorebooks/${enc(d.ctxBookId)}/entries/${enc(d.ctxEntryId)}`;
+  const isCtxBook = (lb) => isRecord(lb) && Array.isArray(lb.tags) && lb.tags.includes(CTX_BOOK_TAG);
+  /** 상태 항목의 설정. 상시 · @ Depth 1(마지막 메시지 바로 앞) · system. */
+  const ctxEntryBody = (content) => ({
+    name: CTX_ENTRY_NAME, content, constant: true, keys: [], position: 2, depth: 1, role: "system", order: 100,
+    enabled: true, preventRecursion: true, excludeFromVectorization: true, dynamicState: { jumeoni: "context" },
+  });
+  /** 로어북 · 항목 id가 없을 때만: 이 방의 주머니 로어북을 찾고(GET 1번), 없으면 만든 뒤 항목을 찾거나 만든다. */
+  async function ensureCtxEntry(room, d, content) {
+    let fresh = false;
+    if (!d.ctxBookId) {
+      const books = arr(await api(`lorebooks?chatId=${enc(room.id)}`));
+      const found = books.find((lb) => isCtxBook(lb) && lb.chatId === room.id);
+      if (found) d.ctxBookId = str(found.id, 256);
+      else {
+        const created = await api("lorebooks", { method: "POST", body: {
+          name: `👛 주머니 — ${str(room.chat?.name, 120) || "이름 없는 방"}`,
+          description: "주머니 확장이 관리하는 이 채팅방 전용 로어북이에요. 직접 고치지 마세요.",
+          chatId: room.id, tags: [CTX_BOOK_TAG], scanDepth: 0, tokenBudget: 8192,
+          // 서재 목록에서만 숨긴다(엔진은 이 값을 켜기 판단에 쓰지 않는다).
+          excludeFromVectorization: true, enabled: true, isGlobal: false, hiddenFromLibrary: true,
+        } });
+        d.ctxBookId = str(created?.id, 256);
+        if (!d.ctxBookId) throw new Error("로어북 id를 돌려받지 못했어요.");
+        fresh = true;
+      }
+      d.ctxEntryId = "";
+    }
+    if (!d.ctxEntryId && !fresh) {
+      // 예전에 만든 항목이 있으면 그대로 쓴다(설정도 다시 맞춘다).
+      const rows = arr(await api(`lorebooks/${enc(d.ctxBookId)}/entries`));
+      const hit = rows.find((e) => isRecord(e) && e.dynamicState?.jumeoni === "context") || rows.find((e) => isRecord(e) && e.name === CTX_ENTRY_NAME);
+      if (hit) {
+        d.ctxEntryId = str(hit.id, 256);
+        await api(ctxEntryPath(d), { method: "PATCH", body: ctxEntryBody(content) });
+        return;
+      }
+    }
+    const entry = await api(`lorebooks/${enc(d.ctxBookId)}/entries`, { method: "POST", body: ctxEntryBody(content) });
+    d.ctxEntryId = str(entry?.id, 256);
+    if (!d.ctxEntryId) throw new Error("로어북 항목 id를 돌려받지 못했어요.");
   }
 
   // ── 답장 맞추기: 배달 한 단계 넘기기 · 사용 안내 지우기 · 임무 완료 · 돈 흐름 표시 살피기 (할 게 있을 때만) ──
@@ -776,8 +842,8 @@
     return p;
   }
   /** 최근 메시지(오래된 것 먼저)에서 아직 처리하지 않은 답장을 고른다. 네트워크 없음.
-   *  turn = 이야기가 한 번 진행된 답장(배달 · 사용 안내를 넘긴다): 숨김 메시지를 마지막으로 쓴 뒤에 온 답장.
-   *  숨김 메시지가 목록에 없으면 가장 새 답장만. 이미 처리한 메시지의 새 스와이프(다시 생성)도 turn.
+   *  turn = 이야기가 한 번 진행된 답장(배달 · 사용 안내를 넘긴다): 이미 처리한 답장(1.8.0까지는 숨김 메시지) 뒤에 온 답장.
+   *  기준점이 목록에 없으면 가장 새 답장만. 이미 처리한 메시지의 새 스와이프(다시 생성)도 turn.
    *  turn이 아닌 처리 안 한 답장은 표시가 있을 때만 표시를 살핀다. */
   function planReplies(d, list) {
     const msgs = arr(list).filter((m) => isRecord(m) && m.id != null && String(m.id));
@@ -785,7 +851,7 @@
     const seenIds = new Set(d.processedReplies.map(keyMsgId));
     const ctxIdx = d.contextMessageId ? msgs.findIndex((m) => String(m.id) === d.contextMessageId) : -1;
     const asst = msgs.map((m, i) => ({ m, i })).filter((x) => x.m.role === "assistant" && typeof x.m.content === "string");
-    // 기준점: 숨김 메시지와 이미 처리한 답장 중 가장 나중 것. 그보다 뒤에 온 답장만 이야기가 진행된 답장이다.
+    // 기준점: (예전 숨김 메시지와) 이미 처리한 답장 중 가장 나중 것. 그보다 뒤에 온 답장만 이야기가 진행된 답장이다.
     let anchor = ctxIdx;
     for (const x of asst) if (seenIds.has(String(x.m.id)) && x.i > anchor) anchor = x.i;
     const newest = asst[asst.length - 1];
@@ -910,7 +976,7 @@
     const act = readActiveId();
     if (bridge.armFor !== act) { bridge.armFor = act; bridge.arm = true; }
     if (prev.trim() && !val.trim()) { composer.armed = true; composer.tries = 0; bridge.arm = true; }
-    // 보내는 순간에는 맞추지 않는다(답장이 아직 없고, 숨김 메시지를 이때 바꾸면 안 된다). 다음 입력부터.
+    // 보내는 순간에는 맞추지 않는다(답장이 아직 없고, 상태 항목을 이때 바꾸면 안 된다). 다음 입력부터.
     if (e.type === "keydown" && e.key === "Enter" && !e.isComposing && val.trim()) { composer.armed = true; composer.tries = 0; bridge.arm = true; return; }
     // 아래 답장 맞추기를 먼저 걸어 두고(같은 처리 안에서), 다리는 그다음에 돈다.
     if (bridge.arm && val.trim()) { bridge.arm = false; void Promise.resolve().then(() => bridgeActive("composer")); }
@@ -921,7 +987,7 @@
     if (composer.tries >= COMPOSER_TRIES) composer.armed = false;
   }
 
-  // ── 콘보 다리 (1.7.0): 엔진의 연결된 채팅은 콘보 → RP 방향으로 읽지 않아서, 콘보 최근 문자를 숨김 메시지에 넣는다 ──
+  // ── 콘보 다리 (1.7.0): 엔진의 연결된 채팅은 콘보 → RP 방향으로 읽지 않아서, 콘보 최근 문자를 상태 항목에 넣는다 ──
   // at: RP 방 id → 마지막으로 콘보를 읽은 때 · seen: RP 방 id → { convoId, at, last }(콘보 목록의 마지막 메시지 시각 비교용)
   const bridge = { at: new Map(), seen: new Map(), q: new Map(), later: null, arm: true, armFor: "" };
   onCleanup(() => { if (bridge.later != null) timers.clear(bridge.later); bridge.later = null; });
@@ -965,7 +1031,7 @@
       .sort((a, b) => a.ts - b.ts || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).slice(-FEED_MAX);
     return JSON.stringify(d.convoFeed) !== before;
   }
-  /** 문자 줄을 방에 넣는다. 바뀌었을 때만 저장(+ 숨김 메시지). now면 800ms 묶기 없이 바로 맞춘다. */
+  /** 문자 줄을 방에 넣는다. 바뀌었을 때만 저장(+ 상태 항목). now면 800ms 묶기 없이 바로 맞춘다. */
   function feedApply(room, items, now) {
     if (!bridgeOn(room) || !mergeFeed(room.data, items)) return false;
     scheduleSave(room);
@@ -994,10 +1060,10 @@
     if (bridge.later != null) return;
     bridge.later = timers.set(() => { bridge.later = null; void bridgeRun(chatId, "later"); }, Math.max(0, ms) + 50);
   }
-  /** 콘보 최근 메시지 BRIDGE_LIMIT개를 GET 1번(4초에 1번까지). 새 줄이 있을 때만 저장 · 숨김 메시지. */
+  /** 콘보 최근 메시지 BRIDGE_LIMIT개를 GET 1번(4초에 1번까지). 새 줄이 있을 때만 저장 · 상태 항목. */
   async function runBridge(chatId, reason) {
     await Promise.resolve();
-    // 답장 맞추기가 돌고 있으면 끝난 뒤에(숨김 메시지를 먼저 옮기면 그 답장을 이야기 진행으로 못 볼 수 있다).
+    // 답장 맞추기가 돌고 있으면 끝난 뒤에(같은 방의 저장이 겹치지 않게).
     const rq = reconQ.get(chatId);
     if (rq) await rq;
     let room = state.rooms.get(chatId);
@@ -1097,7 +1163,8 @@
     if (room.lore) return room.lore;
     const res = await api("lorebooks");
     const all = Array.isArray(res) ? res : arr(res?.items || res?.lorebooks);
-    const books = activeLorebooks(all, room.chat).slice(0, CAP.books);
+    // 주머니가 만든 상태 로어북은 세계관 자료가 아니므로 뺀다.
+    const books = activeLorebooks(all, room.chat).filter((lb) => !isCtxBook(lb)).slice(0, CAP.books);
     const entries = [];
     for (const lb of books) {
       let list = [];
@@ -1230,7 +1297,7 @@
     const prev = room.data;
     const keep = !!(opts.rerun && !opts.reset && prev);
     const d = keep ? prev : freshData(room.id);
-    if (!keep && prev) { d.contextMessageId = prev.contextMessageId; d.contextText = prev.contextText; d.send = prev.send; d.autoMoney = prev.autoMoney; d.processedReplies = prev.processedReplies; d.prBase = prev.prBase; d.convoBridge = prev.convoBridge; d.convoFeed = prev.convoFeed; }
+    if (!keep && prev) { d.contextMessageId = prev.contextMessageId; d.contextText = prev.contextText; d.ctxBookId = prev.ctxBookId; d.ctxEntryId = prev.ctxEntryId;d.send = prev.send; d.autoMoney = prev.autoMoney; d.processedReplies = prev.processedReplies; d.prBase = prev.prBase; d.convoBridge = prev.convoBridge; d.convoFeed = prev.convoFeed; }
     d.pack = {
       currency: str(j.currency, 20) || (keep ? prev.pack.currency : "골드"),
       statName: str(j.statName, 30),
@@ -1481,10 +1548,12 @@
     if (room.saveTimer != null) { timers.clear(room.saveTimer); room.saveTimer = null; }
     state.busy = "wipe"; setStatus(""); render();
     try {
-      if (d.contextMessageId) {
-        try { await api(`chats/${enc(room.id)}/messages/${enc(d.contextMessageId)}?trash=false`, { method: "DELETE" }); }
+      await dropOldContextMessage(room, d);
+      // 이 방의 주머니 상태 로어북도 지운다(주머니가 만든 것만, 없으면 404 무시).
+      if (d.ctxBookId) {
+        try { await api(`lorebooks/${enc(d.ctxBookId)}`, { method: "DELETE" }); }
         catch (e) { if (e.status !== 404) throw e; }
-        d.contextMessageId = ""; d.contextText = "";
+        d.ctxBookId = ""; d.ctxEntryId = ""; d.contextText = "";
       }
       await api(`chats/${enc(room.id)}/metadata`, { method: "PATCH", body: { [DATA_KEY]: null } });
       room.data = null; state.setup = null; state.tab = "wallet";
@@ -2190,7 +2259,7 @@
       local.sending = false;
       if (s.killTimer != null) timers.clear(s.killTimer);
       if (msg.send === s) msg.send = null;
-      // 콘보 다리: 받은 문자가 있으면 RP 숨김 메시지를 바로 맞춘다(다음 RP 답장 전에).
+      // 콘보 다리: 받은 문자가 있으면 RP 상태 항목을 바로 맞춘다(다음 RP 답장 전에).
       const rpRoom = s.rpId ? state.rooms.get(s.rpId) : null;
       if (rpRoom) flushNow(rpRoom);
       if (msgVisible() && msg.selId === chatId) msgViewed(chatId);
@@ -3343,15 +3412,15 @@
     const d = room.data;
     const box = h("div", { class: "jmn-body" });
     box.append(hint("칸을 고치고 다른 곳을 누르면 저장돼요."));
-    const flipSend = () => { const on = !d.send; markSaved("send"); edit(room, (x) => { x.send = on; }, on ? "지금 상태를 RP에 숨김 메시지로 전달해요." : "RP에 전달하지 않아요. 숨김 메시지를 지워요."); };
+    const flipSend = () => { const on = !d.send; markSaved("send"); edit(room, (x) => { x.send = on; }, on ? "지금 상태를 채팅방 전용 로어북(@ Depth 1)으로 RP에 전달해요." : "RP에 전달하지 않아요. 상태 항목을 꺼 둬요."); };
     const flipMoney = () => { const on = !d.autoMoney; markSaved("money"); edit(room, (x) => { x.autoMoney = on; }, on ? "RP 속에서 돈이 오가면 답장 끝 표시를 읽어 잔고에 바로 반영해요. 지갑 내역에서 되돌릴 수 있어요." : "RP 속 돈 흐름을 자동으로 반영하지 않아요."); };
     const flipBridge = () => { const on = !d.convoBridge; markSaved("bridge"); edit(room, (x) => { x.convoBridge = on; }, on ? "연결된 콘보에서 주고받은 최근 문자를 다음 RP 답장에 참고로 전달해요." : "콘보 대화를 RP에 전달하지 않아요."); };
     box.append(h("div", { class: "jmn-swlist" },
-      switchRow("send", "RP에 전달", "지갑 · 가방 · 임무 · 배달 상태를 숨김 메시지로 알려 줘요", d.send, flipSend),
+      switchRow("send", "RP에 전달", "지갑 · 가방 · 임무 · 배달 상태를 채팅방 전용 로어북(@ Depth 1)으로 알려 줘요", d.send, flipSend),
       switchRow("money", "RP 속 돈 흐름 자동 반영", "답장 끝의 [송금] · [입금] · [출금] 표시를 바로 반영해요", d.autoMoney, flipMoney),
       switchRow("bridge", "콘보 대화를 RP에 알려주기", "연결된 콘보에서 주고받은 최근 문자를 다음 RP 답장에 참고로 전달해요.", d.convoBridge, flipBridge),
       h("div", { class: "jmn-swrow" },
-        h("div", { class: "jmn-row-main" }, h("span", { class: "jmn-row-title", text: "통장 내역을 RP에 알려주기" }), h("small", { text: "최근 몇 건을 숨김 메시지로 전달할지 골라요. 10건이면 답장마다 약 200토큰 늘어요" })),
+        h("div", { class: "jmn-row-main" }, h("span", { class: "jmn-row-title", text: "통장 내역을 RP에 알려주기" }), h("small", { text: "최근 몇 건을 RP에 전달할지 골라요. 10건이면 답장마다 약 200토큰 늘어요" })),
         savedEl("ledger"),
         segPill("ledger", ["끔", "5건", "10건", "20건"], Math.max(0, [0, 5, 10, 20].indexOf(d.ledgerShare || 0)), (i) => { const n = [0, 5, 10, 20][i]; markSaved("ledger"); edit(room, (x) => { x.ledgerShare = n; }, n ? `통장 내역 최근 ${n}건을 RP에 전달해요.` : "통장 내역은 최근 거래 1~2건만 전달해요."); }, { label: "통장 내역 건수", nav: true })),
       h("div", { class: "jmn-swrow" },
@@ -3372,7 +3441,7 @@
       box.append(h("div", { class: "jmn-form-grid" },
         field(w.who === "pc" ? "내 통장 이름" : "NPC 통장 이름", setIn(room, w.name, (x, v, el) => { w.name = str(v, 40) || w.name; el.value = w.name; }, { maxlength: "40" })),
         field(`잔고 (${d.pack.currency})`, setIn(room, String(w.balance), (x, v, el) => { w.balance = num(v); el.value = String(w.balance); }, { inputmode: "numeric" }))));
-      // 월급: 세 칸 모두 비우면 없음. 금액이 있을 때만 숨김 전달에 들어간다.
+      // 월급: 세 칸 모두 비우면 없음. 금액이 있을 때만 RP 전달에 들어간다.
       const setSalary = (key, v, el) => {
         const cur = w.salary || { amount: 0, when: "", from: "" };
         const nextS = normSalary({ ...cur, [key]: v });
@@ -3480,7 +3549,7 @@
     if (state.confirm === "wipe") {
       box.append(h("div", { class: "jmn-form" },
         h("b", { text: "이 방의 주머니 데이터를 모두 지울까요?" }),
-        hint("지갑 · 가방 · 내역 · 임무 · 가게와 RP에 보낸 숨김 메시지가 지워져요. 되돌릴 수 없어요."),
+        hint("지갑 · 가방 · 내역 · 임무 · 가게와 이 방의 주머니 로어북이 지워져요. 되돌릴 수 없어요."),
         h("div", { class: "jmn-actions" },
           btn(state.busy === "wipe" ? "지우는 중…" : "지우기", () => wipeRoom(room), { danger: true, disabled: !!state.busy }),
           btn("취소", () => { state.confirm = null; render(); }, { ghost: true }))));
@@ -3624,7 +3693,7 @@
       if (document.visibilityState !== "visible") for (const r of state.rooms.values()) flushNow(r);
       else { updateFab(); void reconcileActive("visible"); void bridgeActive("visible"); }
     });
-    // 채팅 입력칸에 처음 입력할 때: 놓친 답장 신호를 다음 메시지를 보내기 전에 맞춘다(숨김 메시지가 제때 바뀌도록).
+    // 채팅 입력칸에 처음 입력할 때: 놓친 답장 신호를 다음 메시지를 보내기 전에 맞춘다(상태 항목이 제때 바뀌도록).
     listen(document, "keydown", onComposerKey, true);
     listen(document, "input", onComposerKey, true);
     // 다른 탭에서 방을 옮기거나 제안을 정리했을 때.
