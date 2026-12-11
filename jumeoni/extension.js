@@ -23,7 +23,11 @@
   //  예전 숨김 메시지는 기록 중간에서 지웠다 새로 붙여서, 그 뒤가 모두 다시 읽혀 캐시가 깨졌다.
   //  내용이 바뀐 저장 때만 항목 PATCH 1번(처음 한 번만 로어북 찾기 GET 1번 + 만들기 POST). 비면 항목을 끈다. 위 글의 ‘숨김 메시지’는 이제 이 항목이다.
   //  예전 숨김 메시지가 남아 있으면 한 번만 지운다.
-  const VERSION = "1.9.0";
+  // 1.10.0 자리 고르기: 방의 프리셋에서 로어북 칸이 채팅 기록 뒤에 있으면 상태 항목을 그 칸(로어북 '뒤' 자리)에 넣는다.
+  //  그러면 프리셋에서 정한 순서대로(예: 기억서재 뒤) 들어간다. 로어북 칸이 채팅 기록 앞(캐시되는 앞부분)이면
+  //  상태가 바뀔 때마다 캐시가 깨지므로 예전처럼 @ Depth 1에 둔다. 프리셋은 내용이 바뀐 저장 때만,
+  //  같은 프리셋이면 10분에 1번까지 GET 1번으로 본다. 자리가 바뀔 때만 항목 PATCH에 위치 값을 함께 보낸다.
+  const VERSION = "1.10.0";
   const DATA_KEY = "jumeoniV1";
   const POS_KEY = "marinara.jumeoni.fab.v1";
   const PENDING_KEY = "marinara.jumeoni.pending.v1";
@@ -223,7 +227,7 @@
     return {
       v: 1, ownerChatId: chatId, pack: { currency: "골드", statName: "", shops: [] },
       wallets: [{ id: uid(), who: "pc", name: "나", balance: 0 }], stat: 0, ledger: [], bag: [], quests: [], deliveries: [],
-      send: true, autoMoney: true, processedReplies: [], prBase: false, usedNote: "", contextMessageId: "", contextText: "", ctxBookId: "", ctxEntryId: "",
+      send: true, autoMoney: true, processedReplies: [], prBase: false, usedNote: "", contextMessageId: "", contextText: "", ctxBookId: "", ctxEntryId: "", ctxPlace: "",
       convoBridge: true, convoFeed: [], ledgerShare: 5,
     };
   }
@@ -337,6 +341,8 @@
     // 1.9.0: 채팅방 전용 로어북과 그 상태 항목.
     d.ctxBookId = str(r.ctxBookId, 256);
     d.ctxEntryId = str(r.ctxEntryId, 256);
+    // 1.10.0: 상태 항목에 마지막으로 맞춘 자리("lore" | "depth"). 없으면 다음 저장 때 한 번 맞춘다.
+    d.ctxPlace = r.ctxPlace === "lore" || r.ctxPlace === "depth" ? r.ctxPlace : "";
     // 1.7.0: 콘보 다리(없던 데이터는 켜짐 · 빈 목록).
     d.convoBridge = r.convoBridge !== false;
     d.ledgerShare = [0, 5, 10, 20].includes(Number(r.ledgerShare)) ? Number(r.ledgerShare) : 5;
@@ -751,13 +757,14 @@
     catch (e) { if (e.status !== 404) throw e; }
     d.contextMessageId = ""; d.contextText = "";
   }
-  /** 내용이 바뀌었을 때만: 채팅방 전용 로어북의 상태 항목(@ Depth 1)을 PATCH 1번. 비면 항목을 끈다(지우지 않음).
-   *  기록 중간의 메시지를 지우거나 끝에 붙이지 않으므로 프롬프트 캐시가 깨지지 않는다. */
+  /** 내용이 바뀌었을 때만: 채팅방 전용 로어북의 상태 항목을 PATCH 1번. 비면 항목을 끈다(지우지 않음).
+   *  자리는 placeFor가 고른다(로어북 칸 또는 @ Depth 1). 어느 쪽이든 채팅 기록 뒤라 프롬프트 캐시가 깨지지 않는다. */
   async function syncContext(room, d) {
     if (!isRp(room.chat)) return;
     await dropOldContextMessage(room, d);
     const content = buildContext(d);
-    if (content === d.contextText && (!content || d.ctxEntryId)) return;
+    // 내용이 그대로여도 자리를 아직 안 맞춘 항목(1.9.0에서 넘어온 것)은 한 번 맞춘다.
+    if (content === d.contextText && (!content || (d.ctxEntryId && d.ctxPlace))) return;
     if (!content) {
       if (d.ctxBookId && d.ctxEntryId) {
         try { await api(ctxEntryPath(d), { method: "PATCH", body: { enabled: false } }); }
@@ -766,11 +773,15 @@
       d.contextText = "";
       return;
     }
+    const place = await placeFor(room);
     // 로어북이나 항목이 지워졌으면(404) id를 비우고 한 번만 다시 만든다.
     for (let attempt = 0; ; attempt++) {
       try {
-        if (d.ctxBookId && d.ctxEntryId) await api(ctxEntryPath(d), { method: "PATCH", body: { content, enabled: true } });
-        else await ensureCtxEntry(room, d, content);
+        if (d.ctxBookId && d.ctxEntryId) {
+          const body = { content, enabled: true };
+          if (place !== d.ctxPlace) Object.assign(body, placeBody(place));
+          await api(ctxEntryPath(d), { method: "PATCH", body });
+        } else await ensureCtxEntry(room, d, content, place);
         break;
       } catch (e) {
         if (e.status !== 404 || attempt > 0) throw e;
@@ -778,16 +789,53 @@
       }
     }
     d.contextText = content;
+    d.ctxPlace = place;
+  }
+  /** 자리별 항목 설정. lore = 로어북 '뒤' 자리(프리셋의 로어북 칸), depth = @ Depth 1(마지막 메시지 바로 앞). */
+  const placeBody = (place) => place === "lore"
+    ? { position: 1, depth: 1, role: "system" }
+    : { position: 2, depth: 1, role: "system" };
+  const placeCache = new Map(); // 프리셋 id → { place, at }
+  const PLACE_TTL_MS = 10 * 60 * 1000;
+  const markerType = (s) => {
+    if (!isRecord(s) || !s.isMarker) return "";
+    const cfg = parseRecord(s.markerConfig);
+    return str(cfg.type, 40);
+  };
+  /** 방의 프리셋에서 로어북 칸이 채팅 기록 뒤에 있으면 "lore", 아니면(모르면) "depth". */
+  async function placeFor(room) {
+    const presetId = str(room.chat?.promptPresetId, 256);
+    if (!presetId) return "depth";
+    const hit = placeCache.get(presetId);
+    if (hit && Date.now() - hit.at < PLACE_TTL_MS) return hit.place;
+    let place = "depth";
+    try {
+      const full = await api(`prompts/${enc(presetId)}/full`);
+      const sections = Array.isArray(full?.sections) ? full.sections : [];
+      let order = full?.preset?.sectionOrder;
+      if (typeof order === "string") { try { order = JSON.parse(order); } catch { order = null; } }
+      const byId = new Map(sections.map((s) => [s.id, s]));
+      const list = (Array.isArray(order) && order.length ? order.map((id) => byId.get(id)) : sections)
+        .filter((s) => isRecord(s) && s.enabled !== false && s.enabled !== "false" && s.injectionPosition !== "depth");
+      const history = list.findIndex((s) => markerType(s) === "chat_history");
+      // 엔진은 '뒤' 자리를 프리셋 순서에서 처음 나오는 로어북(전체) · 월드인포 뒤 칸에 붙인다.
+      const lore = list.findIndex((s) => markerType(s) === "lorebook" || markerType(s) === "world_info_after");
+      if (history >= 0 && lore > history) place = "lore";
+    } catch (e) {
+      log.warn("[주머니] 프리셋을 읽지 못해 @ Depth 1에 둬요", e);
+    }
+    placeCache.set(presetId, { place, at: Date.now() });
+    return place;
   }
   const ctxEntryPath = (d) => `lorebooks/${enc(d.ctxBookId)}/entries/${enc(d.ctxEntryId)}`;
   const isCtxBook = (lb) => isRecord(lb) && Array.isArray(lb.tags) && lb.tags.includes(CTX_BOOK_TAG);
-  /** 상태 항목의 설정. 상시 · @ Depth 1(마지막 메시지 바로 앞) · system. */
-  const ctxEntryBody = (content) => ({
-    name: CTX_ENTRY_NAME, content, constant: true, keys: [], position: 2, depth: 1, role: "system", order: 100,
+  /** 상태 항목의 설정. 상시 · system · 자리는 placeBody. */
+  const ctxEntryBody = (content, place) => ({
+    name: CTX_ENTRY_NAME, content, constant: true, keys: [], ...placeBody(place), order: 100,
     enabled: true, preventRecursion: true, excludeFromVectorization: true, dynamicState: { jumeoni: "context" },
   });
   /** 로어북 · 항목 id가 없을 때만: 이 방의 주머니 로어북을 찾고(GET 1번), 없으면 만든 뒤 항목을 찾거나 만든다. */
-  async function ensureCtxEntry(room, d, content) {
+  async function ensureCtxEntry(room, d, content, place) {
     let fresh = false;
     if (!d.ctxBookId) {
       const books = arr(await api(`lorebooks?chatId=${enc(room.id)}`));
@@ -813,11 +861,11 @@
       const hit = rows.find((e) => isRecord(e) && e.dynamicState?.jumeoni === "context") || rows.find((e) => isRecord(e) && e.name === CTX_ENTRY_NAME);
       if (hit) {
         d.ctxEntryId = str(hit.id, 256);
-        await api(ctxEntryPath(d), { method: "PATCH", body: ctxEntryBody(content) });
+        await api(ctxEntryPath(d), { method: "PATCH", body: ctxEntryBody(content, place) });
         return;
       }
     }
-    const entry = await api(`lorebooks/${enc(d.ctxBookId)}/entries`, { method: "POST", body: ctxEntryBody(content) });
+    const entry = await api(`lorebooks/${enc(d.ctxBookId)}/entries`, { method: "POST", body: ctxEntryBody(content, place) });
     d.ctxEntryId = str(entry?.id, 256);
     if (!d.ctxEntryId) throw new Error("로어북 항목 id를 돌려받지 못했어요.");
   }
@@ -1297,7 +1345,7 @@
     const prev = room.data;
     const keep = !!(opts.rerun && !opts.reset && prev);
     const d = keep ? prev : freshData(room.id);
-    if (!keep && prev) { d.contextMessageId = prev.contextMessageId; d.contextText = prev.contextText; d.ctxBookId = prev.ctxBookId; d.ctxEntryId = prev.ctxEntryId;d.send = prev.send; d.autoMoney = prev.autoMoney; d.processedReplies = prev.processedReplies; d.prBase = prev.prBase; d.convoBridge = prev.convoBridge; d.convoFeed = prev.convoFeed; }
+    if (!keep && prev) { d.contextMessageId = prev.contextMessageId; d.contextText = prev.contextText; d.ctxBookId = prev.ctxBookId; d.ctxEntryId = prev.ctxEntryId; d.ctxPlace = prev.ctxPlace; d.send = prev.send; d.autoMoney = prev.autoMoney; d.processedReplies = prev.processedReplies; d.prBase = prev.prBase; d.convoBridge = prev.convoBridge; d.convoFeed = prev.convoFeed; }
     d.pack = {
       currency: str(j.currency, 20) || (keep ? prev.pack.currency : "골드"),
       statName: str(j.statName, 30),
@@ -3412,11 +3460,11 @@
     const d = room.data;
     const box = h("div", { class: "jmn-body" });
     box.append(hint("칸을 고치고 다른 곳을 누르면 저장돼요."));
-    const flipSend = () => { const on = !d.send; markSaved("send"); edit(room, (x) => { x.send = on; }, on ? "지금 상태를 채팅방 전용 로어북(@ Depth 1)으로 RP에 전달해요." : "RP에 전달하지 않아요. 상태 항목을 꺼 둬요."); };
+    const flipSend = () => { const on = !d.send; markSaved("send"); edit(room, (x) => { x.send = on; }, on ? "지금 상태를 채팅방 전용 로어북으로 RP에 전달해요." : "RP에 전달하지 않아요. 상태 항목을 꺼 둬요."); };
     const flipMoney = () => { const on = !d.autoMoney; markSaved("money"); edit(room, (x) => { x.autoMoney = on; }, on ? "RP 속에서 돈이 오가면 답장 끝 표시를 읽어 잔고에 바로 반영해요. 지갑 내역에서 되돌릴 수 있어요." : "RP 속 돈 흐름을 자동으로 반영하지 않아요."); };
     const flipBridge = () => { const on = !d.convoBridge; markSaved("bridge"); edit(room, (x) => { x.convoBridge = on; }, on ? "연결된 콘보에서 주고받은 최근 문자를 다음 RP 답장에 참고로 전달해요." : "콘보 대화를 RP에 전달하지 않아요."); };
     box.append(h("div", { class: "jmn-swlist" },
-      switchRow("send", "RP에 전달", "지갑 · 가방 · 임무 · 배달 상태를 채팅방 전용 로어북(@ Depth 1)으로 알려 줘요", d.send, flipSend),
+      switchRow("send", "RP에 전달", "지갑 · 가방 · 임무 · 배달 상태를 채팅방 전용 로어북으로 알려 줘요. 프리셋의 로어북 칸이 채팅 기록 뒤에 있으면 그 칸에, 아니면 마지막 메시지 바로 앞(@ Depth 1)에 들어가요", d.send, flipSend),
       switchRow("money", "RP 속 돈 흐름 자동 반영", "답장 끝의 [송금] · [입금] · [출금] 표시를 바로 반영해요", d.autoMoney, flipMoney),
       switchRow("bridge", "콘보 대화를 RP에 알려주기", "연결된 콘보에서 주고받은 최근 문자를 다음 RP 답장에 참고로 전달해요.", d.convoBridge, flipBridge),
       h("div", { class: "jmn-swrow" },
